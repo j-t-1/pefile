@@ -7463,9 +7463,9 @@ class PE:
     ##
 
     @staticmethod
-    def get_data_from_qword(word):
+    def get_data_from_qword(qword):
         """Return an eight byte string representing the quad-word value (little endian)."""
-        return struct.pack("<Q", word)
+        return struct.pack("<Q", qword)
 
     @staticmethod
     def get_qword_from_data(data, offset):
@@ -7523,6 +7523,13 @@ class PE:
             ):
                 self.set_data_bytes(section_data_start, section.get_data())
 
+    def __is_readable_at_rva(self, rva, size):
+        """Return whether 'size' bytes of file data can be read at the given RVA."""
+        try:
+            return len(self.get_data(rva, size)) == size
+        except PEFormatError:
+            return False
+
     def relocate_image(self, new_ImageBase):
         """Apply the relocation information to the image using the provided image base.
 
@@ -7538,6 +7545,15 @@ class PE:
         """
 
         relocation_difference = new_ImageBase - self.OPTIONAL_HEADER.ImageBase
+
+        # Size of the value each relocation type fixes up
+        relocation_target_sizes = {
+            RELOCATION_TYPE["IMAGE_REL_BASED_HIGH"]: 2,
+            RELOCATION_TYPE["IMAGE_REL_BASED_LOW"]: 2,
+            RELOCATION_TYPE["IMAGE_REL_BASED_HIGHLOW"]: 4,
+            RELOCATION_TYPE["IMAGE_REL_BASED_HIGHADJ"]: 2,
+            RELOCATION_TYPE["IMAGE_REL_BASED_DIR64"]: 8,
+        }
 
         if (
             len(self.OPTIONAL_HEADER.DATA_DIRECTORY) >= 6
@@ -7561,6 +7577,19 @@ class PE:
                     while entry_idx < len(reloc.entries):
                         entry = reloc.entries[entry_idx]
                         entry_idx += 1
+
+                        target_size = relocation_target_sizes.get(entry.type)
+                        if target_size is not None and not self.__is_readable_at_rva(
+                            entry.rva, target_size
+                        ):
+                            # The value to fix up is not backed by file data
+                            self.__warnings.append(
+                                f"Relocation target at RVA {entry.rva:#x} can't be read"
+                            )
+                            if entry.type == RELOCATION_TYPE["IMAGE_REL_BASED_HIGHADJ"]:
+                                # Also skip the entry holding the low 16 bits
+                                entry_idx += 1
+                            continue
 
                         if entry.type == RELOCATION_TYPE["IMAGE_REL_BASED_ABSOLUTE"]:
                             # Nothing to do for this type of relocation
@@ -7635,10 +7664,14 @@ class PE:
                             # Apply the difference to the 64-bit value at the offset
                             # RVA=entry.rva
 
+                            # Wrap around like the 32-bit fix-ups do
                             self.set_qword_at_rva(
                                 entry.rva,
-                                self.get_qword_at_rva(entry.rva)
-                                + relocation_difference,
+                                (
+                                    self.get_qword_at_rva(entry.rva)
+                                    + relocation_difference
+                                )
+                                & 0xFFFFFFFFFFFFFFFF,
                             )
 
             self.OPTIONAL_HEADER.ImageBase = new_ImageBase
